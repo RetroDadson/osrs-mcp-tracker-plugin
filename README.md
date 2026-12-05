@@ -11,17 +11,16 @@ Currently tracks:
 
 * Inventory, equipment, bank, rune pouch, quiver, seed vault, potion storage, and shared bank
 * Skill XP
-* HP, prayer, and run energy
 * Quest completion status
-* Name and health of the NPC the player is interacting with
 * Achievement Diaries
 * Collection Log
 * Combat Achievements
 * Slayer task (current task and completed tasks)
 * Clue scroll completions
-* Deaths (time and likely killer)
 * Farming patches
 * Account type (regular, Ironman, Hardcore, Ultimate, Group)
+
+Data is sent as an **hourly snapshot** while you're logged in, not streamed live. The plugin also syncs about a minute after you log in, when you log out, when your Slayer task changes, when you level up, and when you complete a quest or achievement diary task. Use the **Sync now** button in the plugin's side panel whenever you want fresher data. Clue and Slayer completions are queued with the time they happened and sent with the next sync.
 
 The server also pulls boss/activity kill counts and clue scroll totals from the OSRS Hiscores, so the plugin doesn't need to track those itself.
 

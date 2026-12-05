@@ -53,6 +53,27 @@ public class AchievementDiaryState implements ConsumableState {
         }
     }
 
+    /** True if {@code varpId} is one of the diary varps tracked here. */
+    static boolean isDiaryVarp(int varpId) {
+        for (int id : diaryVarps) if (id == varpId) return true;
+        return false;
+    }
+
+    /** True if {@code varbitId} is one of the diary varbits tracked here. */
+    static boolean isDiaryVarbit(int varbitId) {
+        for (int id : diaryVarbits) if (id == varbitId) return true;
+        return false;
+    }
+
+    /**
+     * True if any diary task was completed since {@code previous} (same player only). Diary vars
+     * only ever gain completed-task bits, so any change from a settled baseline is progress.
+     */
+    public boolean progressedSince(AchievementDiaryState previous) {
+        if (previous == null || playerName == null || !playerName.equals(previous.playerName)) return false;
+        return !equals(previous);
+    }
+
     @Override
     public Object get() {
         return diaryVarValues;

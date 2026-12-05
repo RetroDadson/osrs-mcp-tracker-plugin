@@ -69,7 +69,8 @@ public class CollectionLogWidgetSubscriber {
                 try {
                     int itemId = (int) args[1];
                     int quantity = (int) args[2];
-                    collectionLogV2Manager.storeClogItem(itemId, quantity);
+                    String playerName = client.getLocalPlayer() != null ? client.getLocalPlayer().getName() : null;
+                    collectionLogV2Manager.storeClogItem(playerName, itemId, quantity);
                 } catch (Exception ignored) {
                     //
                 }

@@ -29,6 +29,18 @@ public class QuestState implements ConsumableState {
         return result;
     }
 
+    /** True if any quest is finished now that wasn't in {@code previous} (same player only). */
+    public boolean completedAnySince(QuestState previous) {
+        if (previous == null || playerName == null || !playerName.equals(previous.playerName)) return false;
+        for (Map.Entry<Integer, net.runelite.api.QuestState> entry : questStateMap.entrySet()) {
+            if (entry.getValue() == net.runelite.api.QuestState.FINISHED
+                    && previous.questStateMap.get(entry.getKey()) != net.runelite.api.QuestState.FINISHED) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     @Override
     public String whoOwnsThis() {
         return playerName;

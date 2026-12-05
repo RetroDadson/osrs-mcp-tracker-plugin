@@ -43,31 +43,6 @@ public class HttpRequestService {
         return executeRequest(request, "POST", url, requestJson);
     }
 
-    /**
-     * Fire-and-forget POST on OkHttp's dispatcher thread. Use this from event subscribers, which run on
-     * the client thread: a blocking call there would freeze the game until the server responds or times out.
-     */
-    public void postAsync(String url, String authToken, Object requestBody) {
-        String requestJson = gson.toJson(requestBody);
-        RequestBody body = RequestBody.create(JSON, requestJson);
-
-        Request request = buildRequest(url, authToken).post(body).build();
-
-        okHttpClient.newCall(request).enqueue(new Callback() {
-            @Override
-            public void onFailure(Call call, IOException ex) {
-                log.warn("POST {} failed: {}", url, ex.toString());
-            }
-
-            @Override
-            public void onResponse(Call call, Response response) {
-                try (Response r = response) {
-                    logRequest("POST", url, requestJson, r, readBodySafe(r));
-                }
-            }
-        });
-    }
-
     private Request.Builder buildRequest(String url, String authToken) {
         Request.Builder requestBuilder = new Request.Builder().url(url).header("User-Agent", USER_AGENT);
 
@@ -91,10 +66,11 @@ public class HttpRequestService {
         try (Response response = call.execute()) {
             String responseBody = readBodySafe(response);
             logRequest(method, url, requestBody, response, responseBody);
-            return new HttpResponse(response.isSuccessful(), response.code(), responseBody);
+            return new HttpResponse(response.isSuccessful(), response.code(), responseBody,
+                    parseRetryAfterSeconds(response.header("Retry-After")));
         } catch (IOException ex) {
             log.warn("{} {} failed: {}", method, url, ex.toString());
-            return new HttpResponse(false, -1, ex.getMessage());
+            return new HttpResponse(false, -1, ex.getMessage(), 0);
         }
     }
 
@@ -112,6 +88,16 @@ public class HttpRequestService {
                 break;
             default:
                 log.debug("{} {} -> {}\nResponse: {}", method, url, response.code(), responseBody);
+        }
+    }
+
+    /** The delay-seconds form of {@code Retry-After}; 0 when absent or not a number (HTTP-date form is not used by our server). */
+    static int parseRetryAfterSeconds(String header) {
+        if (header == null) return 0;
+        try {
+            return Math.max(0, Integer.parseInt(header.trim()));
+        } catch (NumberFormatException e) {
+            return 0;
         }
     }
 
@@ -137,11 +123,13 @@ public class HttpRequestService {
         private final boolean successful;
         private final int code;
         private final String body;
+        private final int retryAfterSeconds;
 
-        public HttpResponse(boolean successful, int code, String body) {
+        public HttpResponse(boolean successful, int code, String body, int retryAfterSeconds) {
             this.successful = successful;
             this.code = code;
             this.body = body;
+            this.retryAfterSeconds = retryAfterSeconds;
         }
     }
 }
