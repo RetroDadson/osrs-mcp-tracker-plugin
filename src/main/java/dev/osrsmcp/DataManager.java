@@ -11,6 +11,7 @@ import javax.inject.Inject;
 import javax.inject.Singleton;
 import java.util.EnumSet;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 @Slf4j
@@ -26,8 +27,11 @@ public class DataManager {
     private HttpRequestService httpRequestService;
     @Inject
     private Gson gson;
+    @Inject
+    private PendingEvents pendingEvents;
     private String lastVerifiedPlayerName = null;
-    private int skipNextNAttempts = 0;
+    /** The server + token pair {@link #lastVerifiedPlayerName} was confirmed against. */
+    private String lastVerifiedTarget = null;
 
     @Getter
     private final DataState inventory = new DataState("inventory", false);
@@ -38,8 +42,6 @@ public class DataManager {
     @Getter
     private final DataState sharedBank = new DataState("shared_bank", true);
     @Getter
-    private final DataState resources = new DataState("stats", false);
-    @Getter
     private final DataState skills = new DataState("skills", false);
     @Getter
     private final DataState quests = new DataState("quests", false);
@@ -47,8 +49,6 @@ public class DataManager {
     private final DataState runePouch = new DataState("rune_pouch", false);
     @Getter
     private final DataState quiver = new DataState("quiver", false);
-    @Getter
-    private final DataState interacting = new DataState("interacting", false);
     @Getter
     private final DataState seedVault = new DataState("seed_vault", false);
     @Getter
@@ -66,80 +66,84 @@ public class DataManager {
     @Getter
     private final DepositedItems deposited = new DepositedItems();
 
-    public void submitToApi() {
-        if (client.getLocalPlayer() == null || client.getLocalPlayer().getName() == null || isBadWorldType()) return;
-        if (skipNextNAttempts-- > 0) return;
-
-        String playerName = client.getLocalPlayer().getName();
+    /**
+     * Sends everything that changed since the last successful sync, plus any queued events, in one
+     * {@code /api/update}. Blocking, so only ever called from {@link SyncController} on a background
+     * thread. Doesn't touch the game client: {@code playerName} is captured on the client thread by
+     * the caller, which also lets the logout flush run after the local player has gone.
+     * <p>
+     * Sends even when nothing changed, so the server's {@code last_synced} still moves and the AI
+     * knows the snapshot is current.
+     */
+    public SyncResult submitToApi(String playerName) {
         String token = config.authorizationToken().trim();
+        if (token.isEmpty()) return SyncResult.of(SyncResult.Status.NO_TOKEN);
 
-        if (token.length() > 0) {
-            // NOTE: We don't really need to check this everytime I don't think.
-            // Waiting for a game state event is not what we really want either
-            // since the token could be repointed at another login at any time from the website.
-            if (needsVerification(playerName) && !verifyAndCacheLoginName(token, playerName)) {
-                skipNextNAttempts = 10;
-                return;
-            }
-
-            String url = getUpdateUrl();
-            if (url == null) return;
-
-            Map<String, Object> updates = new HashMap<>();
-            updates.put("name", playerName);
-            inventory.consumeState(updates);
-            bank.consumeState(updates);
-            equipment.consumeState(updates);
-            sharedBank.consumeState(updates);
-            resources.consumeState(updates);
-            skills.consumeState(updates);
-            quests.consumeState(updates);
-            runePouch.consumeState(updates);
-            quiver.consumeState(updates);
-            interacting.consumeState(updates);
-            deposited.consumeState(updates);
-            seedVault.consumeState(updates);
-            potionStorage.consumeState(updates);
-            achievementDiary.consumeState(updates);
-            slayerTask.consumeState(updates);
-            combatAchievements.consumeState(updates);
-            farmingPatches.consumeState(updates);
-            accountType.consumeState(updates);
-            collectionLogV2Manager.consumeClogItems(updates);
-
-            if (updates.size() > 1) {
-                HttpRequestService.HttpResponse response = httpRequestService.post(url, token, updates);
-
-                if (!response.isSuccessful()) {
-                    skipNextNAttempts = 10;
-                    if (response.getCode() == 401) {
-                        lastVerifiedPlayerName = null;
-                    }
-                    restoreStateIfNothingUpdated();
-                } else {
-                    collectionLogV2Manager.clearClogItems();
-                }
-            } else {
-                log.debug("Skip POST: no changes to send (fields={})", updates.size());
-            }
+        // NOTE: The token could be repointed at another login at any time from the website, so
+        // this re-verifies whenever the character, the token or the server differs from the last
+        // one confirmed (and after any 401), rather than once per session.
+        String target = baseUrl() + " " + token;
+        if (needsVerification(playerName, target) && !verifyAndCacheLoginName(token, playerName, target)) {
+            return SyncResult.of(SyncResult.Status.NOT_VERIFIED);
         }
+
+        Map<String, Object> updates = new HashMap<>();
+        updates.put("name", playerName);
+        inventory.consumeState(updates);
+        bank.consumeState(updates);
+        equipment.consumeState(updates);
+        sharedBank.consumeState(updates);
+        skills.consumeState(updates);
+        quests.consumeState(updates);
+        runePouch.consumeState(updates);
+        quiver.consumeState(updates);
+        deposited.consumeState(updates);
+        seedVault.consumeState(updates);
+        potionStorage.consumeState(updates);
+        achievementDiary.consumeState(updates);
+        slayerTask.consumeState(updates);
+        combatAchievements.consumeState(updates);
+        farmingPatches.consumeState(updates);
+        accountType.consumeState(updates);
+        collectionLogV2Manager.consumeClogItems(updates);
+        List<SyncEvent> events = pendingEvents.drain(playerName);
+        if (!events.isEmpty()) {
+            updates.put("events", events);
+        }
+
+        HttpRequestService.HttpResponse response = httpRequestService.post(getUpdateUrl(), token, updates);
+        if (response.isSuccessful()) {
+            collectionLogV2Manager.clearClogItems();
+            return SyncResult.of(SyncResult.Status.SUCCESS);
+        }
+
+        restoreStateIfNothingUpdated();
+        pendingEvents.restore(events);
+        if (response.getCode() == 401) {
+            lastVerifiedPlayerName = null;
+        }
+        if (response.getCode() == 429) {
+            return SyncResult.rateLimited(response.getRetryAfterSeconds());
+        }
+        return SyncResult.of(SyncResult.Status.FAILED);
     }
 
-    // NOTE: Re-verify whenever the actively logged-in character differs from the last one we
-    // confirmed (covers both "never checked" and "character changed since last check"), not just
-    // once per session.
-    private boolean needsVerification(String playerName) {
-        return !playerName.equalsIgnoreCase(lastVerifiedPlayerName);
+    private boolean needsVerification(String playerName, String target) {
+        return !playerName.equalsIgnoreCase(lastVerifiedPlayerName) || !target.equals(lastVerifiedTarget);
     }
 
     // It is OK if the token is later revoked/rotated since the update call in submitToApi() will
     // return a 401 where we reset lastVerifiedPlayerName again.
-    private boolean verifyAndCacheLoginName(String token, String playerName) {
+    private boolean verifyAndCacheLoginName(String token, String playerName, String target) {
         String verifiedName = verifyLoginName(token);
         if (verifiedName == null || !verifiedName.equalsIgnoreCase(playerName)) {
             return false;
         }
         lastVerifiedPlayerName = playerName;
+        lastVerifiedTarget = target;
+        // Only changes are normally sent, so a server (or login) that's new to us would never get
+        // anything that hasn't changed since the last sync elsewhere - send the full snapshot.
+        resendSnapshot();
         return true;
     }
 
@@ -162,17 +166,23 @@ public class DataManager {
 
     // NOTE: These states should only be restored if a new update did not come in at some point before calling this
     private void restoreStateIfNothingUpdated() {
+        resendSnapshot();
+        sharedBank.restoreState();
+        deposited.restoreState();
+    }
+
+    /**
+     * Queues every last-known value to be sent again. Leaves out the deposit-box accumulator (it
+     * would double-count) and the shared bank (only sent once the game confirms a save).
+     */
+    private void resendSnapshot() {
         inventory.restoreState();
         bank.restoreState();
         equipment.restoreState();
-        sharedBank.restoreState();
-        resources.restoreState();
         skills.restoreState();
         quests.restoreState();
         runePouch.restoreState();
         quiver.restoreState();
-        interacting.restoreState();
-        deposited.restoreState();
         seedVault.restoreState();
         potionStorage.restoreState();
         achievementDiary.restoreState();
@@ -183,25 +193,11 @@ public class DataManager {
     }
 
     public void reportSlayerTaskCompletion(SlayerTaskCompletion event) {
-        postEvent("slayer-task-completed", event);
+        pendingEvents.add(event);
     }
 
     public void reportClueCompletion(ClueCompletion event) {
-        postEvent("clue-completed", event);
-    }
-
-    public void reportDeath(DeathEvent event) {
-        postEvent("death", event);
-    }
-
-    private void postEvent(String path, Object body) {
-        String token = config.authorizationToken().trim();
-        String baseUrl = baseUrl();
-        if (token.isEmpty() || baseUrl == null) return;
-
-        String url = String.format("%s/api/%s", baseUrl, path);
-        // Called from event subscribers on the client thread, so this must not block.
-        httpRequestService.postAsync(url, token, body);
+        pendingEvents.add(event);
     }
 
     private String baseUrl() {
@@ -209,13 +205,11 @@ public class DataManager {
     }
 
     private String getUpdateUrl() {
-        String baseUrl = baseUrl();
-        if (baseUrl == null) return null;
-
-        return String.format("%s/api/update", baseUrl);
+        return String.format("%s/api/update", baseUrl());
     }
 
-    private boolean isBadWorldType() {
+    /** Client-thread only. Seasonal, Deadman, beta and similar worlds are never synced. */
+    public boolean isBadWorldType() {
         EnumSet<WorldType> worldTypes = client.getWorldType();
         for (WorldType worldType : worldTypes) {
             if (worldType == WorldType.SEASONAL ||

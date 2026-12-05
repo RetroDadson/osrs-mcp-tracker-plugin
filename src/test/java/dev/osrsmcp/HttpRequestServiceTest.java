@@ -2,8 +2,8 @@ package dev.osrsmcp;
 
 import com.google.gson.Gson;
 import java.io.IOException;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.TimeUnit;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.concurrent.atomic.AtomicReference;
 import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
@@ -12,102 +12,85 @@ import okhttp3.Request;
 import okhttp3.Response;
 import okhttp3.ResponseBody;
 import okio.Buffer;
-import org.junit.After;
 import org.junit.Test;
 
 import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 public class HttpRequestServiceTest {
 
-    private static final String URL = "https://osrsmcp.retrodadson.com/api/death";
+    private static final String URL = "https://osrsmcp.retrodadson.com/api/update";
 
-    private final CountDownLatch releaseServer = new CountDownLatch(1);
-    private final CountDownLatch requestHandled = new CountDownLatch(1);
     private final AtomicReference<Request> seenRequest = new AtomicReference<>();
     private final AtomicReference<String> seenBody = new AtomicReference<>();
-    private final AtomicReference<String> requestThread = new AtomicReference<>();
-    private OkHttpClient client;
 
-    /** A "server" that holds every request until the test releases it, so a blocking call would hang the test. */
-    private OkHttpClient slowServer(boolean fail) {
-        return new OkHttpClient.Builder()
+    /** A fake server answering every request with {@code code} (and {@code retryAfter} when set), or failing outright. */
+    private HttpRequestService service(int code, String retryAfter, boolean fail) {
+        OkHttpClient client = new OkHttpClient.Builder()
                 .addInterceptor(chain -> {
-                    requestThread.set(Thread.currentThread().getName());
                     seenRequest.set(chain.request());
                     Buffer buffer = new Buffer();
                     chain.request().body().writeTo(buffer);
                     seenBody.set(buffer.readUtf8());
-                    try {
-                        releaseServer.await(5, TimeUnit.SECONDS);
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                    }
-                    requestHandled.countDown();
                     if (fail) {
                         throw new IOException("server unreachable");
                     }
-                    return new Response.Builder()
+                    Response.Builder response = new Response.Builder()
                             .request(chain.request())
                             .protocol(Protocol.HTTP_1_1)
-                            .code(200)
-                            .message("OK")
-                            .body(ResponseBody.create(MediaType.parse("application/json"), "{}"))
-                            .build();
+                            .code(code)
+                            .message("status")
+                            .body(ResponseBody.create(MediaType.parse("application/json"), "{}"));
+                    if (retryAfter != null) {
+                        response.header("Retry-After", retryAfter);
+                    }
+                    return response.build();
                 })
                 .build();
-    }
-
-    private HttpRequestService service(OkHttpClient httpClient) {
-        client = httpClient;
-        return new HttpRequestService(httpClient, new OsrsMcpConfig() {
+        return new HttpRequestService(client, new OsrsMcpConfig() {
         }, new Gson());
     }
 
-    @After
-    public void tearDown() {
-        releaseServer.countDown();
-        if (client != null) {
-            client.dispatcher().executorService().shutdown();
-        }
-    }
-
     @Test
-    public void postAsyncReturnsBeforeTheServerResponds() throws Exception {
-        HttpRequestService service = service(slowServer(false));
+    public void postSendsAuthAndJsonBody() {
+        HttpRequestService.HttpResponse response = service(200, null, false)
+                .post(URL, "my-token", Collections.singletonMap("name", "Zezima"));
 
-        long start = System.nanoTime();
-        service.postAsync(URL, "my-token", new DeathEvent("Zezima", "Goblin"));
-        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
-
-        assertTrue("postAsync blocked for " + elapsedMs + "ms", elapsedMs < 1000);
-
-        releaseServer.countDown();
-        assertTrue(requestHandled.await(5, TimeUnit.SECONDS));
-        assertNotEquals(Thread.currentThread().getName(), requestThread.get());
-    }
-
-    @Test
-    public void postAsyncSendsAuthAndJsonBody() throws Exception {
-        HttpRequestService service = service(slowServer(false));
-        releaseServer.countDown();
-
-        service.postAsync(URL, "my-token", new DeathEvent("Zezima", "Goblin"));
-
-        assertTrue(requestHandled.await(5, TimeUnit.SECONDS));
+        assertTrue(response.isSuccessful());
         assertEquals("POST", seenRequest.get().method());
         assertEquals("my-token", seenRequest.get().header("Authorization"));
-        assertEquals(new Gson().toJson(new DeathEvent("Zezima", "Goblin")), seenBody.get());
+        assertEquals("{\"name\":\"Zezima\"}", seenBody.get());
     }
 
     @Test
-    public void postAsyncSwallowsNetworkFailures() throws Exception {
-        HttpRequestService service = service(slowServer(true));
-        releaseServer.countDown();
+    public void postReportsTheServersRetryAfterOnRateLimit() {
+        HttpRequestService.HttpResponse response = service(429, "3", false).post(URL, "my-token", new HashMap<>());
 
-        service.postAsync(URL, "my-token", new DeathEvent("Zezima", "Goblin"));
+        assertFalse(response.isSuccessful());
+        assertEquals(429, response.getCode());
+        assertEquals(3, response.getRetryAfterSeconds());
+    }
 
-        assertTrue(requestHandled.await(5, TimeUnit.SECONDS));
+    @Test
+    public void postReportsNetworkFailuresAsUnsuccessful() {
+        HttpRequestService.HttpResponse response = service(200, null, true).post(URL, "my-token", new HashMap<>());
+
+        assertFalse(response.isSuccessful());
+        assertEquals(-1, response.getCode());
+    }
+
+    @Test
+    public void retryAfterParsingIgnoresMissingAndNonNumericValues() {
+        assertEquals(0, HttpRequestService.parseRetryAfterSeconds(null));
+        assertEquals(0, HttpRequestService.parseRetryAfterSeconds("Wed, 21 Oct 2026 07:28:00 GMT"));
+        assertEquals(0, HttpRequestService.parseRetryAfterSeconds("-5"));
+        assertEquals(12, HttpRequestService.parseRetryAfterSeconds(" 12 "));
+    }
+
+    @Test
+    public void syncEventsSerializeWithTheirTypeAndTimeButNotTheirOwner() {
+        String json = new Gson().toJson(new ClueCompletion("Zezima", "hard", "2026-12-02T12:00:00Z"));
+        assertEquals("{\"type\":\"clue_completed\",\"occurred_at\":\"2026-12-02T12:00:00Z\",\"tier\":\"hard\"}", json);
     }
 }
