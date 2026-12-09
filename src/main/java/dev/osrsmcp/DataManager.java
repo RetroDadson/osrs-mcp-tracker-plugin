@@ -13,6 +13,7 @@ import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 
 @Slf4j
 @Singleton
@@ -29,9 +30,10 @@ public class DataManager {
     private Gson gson;
     @Inject
     private PendingEvents pendingEvents;
-    private String lastVerifiedPlayerName = null;
+    // Volatile: written on OkHttp's callback threads, read when the next sync starts.
+    private volatile String lastVerifiedPlayerName = null;
     /** The server + token pair {@link #lastVerifiedPlayerName} was confirmed against. */
-    private String lastVerifiedTarget = null;
+    private volatile String lastVerifiedTarget = null;
 
     @Getter
     private final DataState inventory = new DataState("inventory", false);
@@ -68,25 +70,39 @@ public class DataManager {
 
     /**
      * Sends everything that changed since the last successful sync, plus any queued events, in one
-     * {@code /api/update}. Blocking, so only ever called from {@link SyncController} on a background
-     * thread. Doesn't touch the game client: {@code playerName} is captured on the client thread by
-     * the caller, which also lets the logout flush run after the local player has gone.
+     * {@code /api/update}. Non-blocking: it only gathers the changes and queues the request, and the
+     * future completes when the server answers. Only {@link SyncController} calls it, one sync at a
+     * time. Doesn't touch the game client: {@code playerName} is captured on the client thread by the
+     * caller, which also lets the logout flush run after the local player has gone.
      * <p>
      * Sends even when nothing changed, so the server's {@code last_synced} still moves and the AI
      * knows the snapshot is current.
      */
-    public SyncResult submitToApi(String playerName) {
+    public CompletableFuture<SyncResult> submitToApi(String playerName) {
         String token = config.authorizationToken().trim();
-        if (token.isEmpty()) return SyncResult.of(SyncResult.Status.NO_TOKEN);
+        if (token.isEmpty()) return CompletableFuture.completedFuture(SyncResult.of(SyncResult.Status.NO_TOKEN));
 
         // NOTE: The token could be repointed at another login at any time from the website, so
         // this re-verifies whenever the character, the token or the server differs from the last
         // one confirmed (and after any 401), rather than once per session.
         String target = baseUrl() + " " + token;
-        if (needsVerification(playerName, target) && !verifyAndCacheLoginName(token, playerName, target)) {
-            return SyncResult.of(SyncResult.Status.NOT_VERIFIED);
+        if (!needsVerification(playerName, target)) {
+            return sendUpdate(playerName, token);
         }
+        return verifyLoginName(token).thenCompose(verifiedName -> {
+            if (verifiedName == null || !verifiedName.equalsIgnoreCase(playerName)) {
+                return CompletableFuture.completedFuture(SyncResult.of(SyncResult.Status.NOT_VERIFIED));
+            }
+            lastVerifiedPlayerName = playerName;
+            lastVerifiedTarget = target;
+            // Only changes are normally sent, so a server (or login) that's new to us would never get
+            // anything that hasn't changed since the last sync elsewhere - send the full snapshot.
+            resendSnapshot();
+            return sendUpdate(playerName, token);
+        });
+    }
 
+    private CompletableFuture<SyncResult> sendUpdate(String playerName, String token) {
         Map<String, Object> updates = new HashMap<>();
         updates.put("name", playerName);
         inventory.consumeState(updates);
@@ -111,57 +127,55 @@ public class DataManager {
             updates.put("events", events);
         }
 
-        HttpRequestService.HttpResponse response = httpRequestService.post(getUpdateUrl(), token, updates);
-        if (response.isSuccessful()) {
-            collectionLogV2Manager.clearClogItems();
-            return SyncResult.of(SyncResult.Status.SUCCESS);
+        CompletableFuture<HttpRequestService.HttpResponse> request;
+        try {
+            request = httpRequestService.post(getUpdateUrl(), token, updates);
+        } catch (RuntimeException e) {
+            request = CompletableFuture.completedFuture(new HttpRequestService.HttpResponse(false, -1, e.toString(), 0));
         }
+        return request.handle((response, error) -> {
+            if (error == null && response.isSuccessful()) {
+                collectionLogV2Manager.clearClogItems();
+                return SyncResult.of(SyncResult.Status.SUCCESS);
+            }
 
-        restoreStateIfNothingUpdated();
-        pendingEvents.restore(events);
-        if (response.getCode() == 401) {
-            lastVerifiedPlayerName = null;
-        }
-        if (response.getCode() == 429) {
-            return SyncResult.rateLimited(response.getRetryAfterSeconds());
-        }
-        return SyncResult.of(SyncResult.Status.FAILED);
+            // Not sent: queue it all again for the next sync.
+            restoreStateIfNothingUpdated();
+            pendingEvents.restore(events);
+            if (error != null) {
+                log.warn("Sync failed: {}", error.toString());
+                return SyncResult.of(SyncResult.Status.FAILED);
+            }
+            // It is OK if the token is later revoked/rotated: the update gets a 401, which forces the
+            // next sync to verify again.
+            if (response.getCode() == 401) {
+                lastVerifiedPlayerName = null;
+            }
+            if (response.getCode() == 429) {
+                return SyncResult.rateLimited(response.getRetryAfterSeconds());
+            }
+            return SyncResult.of(SyncResult.Status.FAILED);
+        });
     }
 
     private boolean needsVerification(String playerName, String target) {
         return !playerName.equalsIgnoreCase(lastVerifiedPlayerName) || !target.equals(lastVerifiedTarget);
     }
 
-    // It is OK if the token is later revoked/rotated since the update call in submitToApi() will
-    // return a 401 where we reset lastVerifiedPlayerName again.
-    private boolean verifyAndCacheLoginName(String token, String playerName, String target) {
-        String verifiedName = verifyLoginName(token);
-        if (verifiedName == null || !verifiedName.equalsIgnoreCase(playerName)) {
-            return false;
-        }
-        lastVerifiedPlayerName = playerName;
-        lastVerifiedTarget = target;
-        // Only changes are normally sent, so a server (or login) that's new to us would never get
-        // anything that hasn't changed since the last sync elsewhere - send the full snapshot.
-        resendSnapshot();
-        return true;
-    }
+    /** Completes with the login_name the token resolves to server-side, or null if the token is invalid/unreachable. */
+    private CompletableFuture<String> verifyLoginName(String token) {
+        String url = baseUrl() + "/api/am-i-logged-in";
 
-    /** Returns the login_name the token resolves to server-side, or null if the token is invalid/unreachable. */
-    private String verifyLoginName(String token) {
-        String baseUrl = baseUrl();
-        String url = baseUrl + "/api/am-i-logged-in";
-
-        HttpRequestService.HttpResponse response = httpRequestService.get(url, token);
-        if (!response.isSuccessful()) return null;
-
-        try {
-            JsonObject body = gson.fromJson(response.getBody(), JsonObject.class);
-            return body != null && body.has("login_name") ? body.get("login_name").getAsString() : null;
-        } catch (Exception e) {
-            log.warn("Failed to parse am-i-logged-in response: {}", e.toString());
-            return null;
-        }
+        return httpRequestService.get(url, token).thenApply(response -> {
+            if (!response.isSuccessful()) return null;
+            try {
+                JsonObject body = gson.fromJson(response.getBody(), JsonObject.class);
+                return body != null && body.has("login_name") ? body.get("login_name").getAsString() : null;
+            } catch (Exception e) {
+                log.warn("Failed to parse am-i-logged-in response: {}", e.toString());
+                return null;
+            }
+        });
     }
 
     // NOTE: These states should only be restored if a new update did not come in at some point before calling this
