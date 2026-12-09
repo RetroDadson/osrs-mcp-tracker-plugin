@@ -5,13 +5,17 @@ import lombok.extern.slf4j.Slf4j;
 import javax.annotation.Nullable;
 import javax.inject.Inject;
 import javax.inject.Singleton;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Runs syncs. Callers (the client thread, the panel) only ever <em>request</em> a sync: the HTTP
- * work runs on RuneLite's background executor, so nothing that touches the game or the UI blocks.
+ * Runs syncs. Callers (the client thread, the panel) only ever <em>request</em> a sync. Gathering
+ * the changes runs as a short task on RuneLite's shared executor, and the HTTP itself is queued on
+ * OkHttp's own dispatcher, so nothing ever waits on the network: not the game, not the UI, and not
+ * the executor other plugins share.
  * <p>
  * Only one sync runs at a time. A non-scheduled request that arrives while one is in flight (a
  * Slayer task change, a quest or diary completion, a level-up, a logout) is remembered and sent shortly after, so it isn't lost; a
@@ -39,6 +43,8 @@ public class SyncController {
     private final SyncScheduler scheduler;
 
     private boolean inFlight;
+    /** The sync in flight, or the last one; completes once its result has been recorded. */
+    private CompletableFuture<Void> current = CompletableFuture.completedFuture(null);
     @Nullable
     private String followUpPlayerName;
     @Nullable
@@ -85,8 +91,8 @@ public class SyncController {
     }
 
     /**
-     * Starts a sync for {@code playerName} on the background executor, unless one is already
-     * running. Returns whether it started.
+     * Starts a sync for {@code playerName} in the background, unless one is already running.
+     * Returns whether it started. Never blocks.
      */
     public boolean request(String playerName, Trigger trigger) {
         synchronized (this) {
@@ -103,35 +109,50 @@ public class SyncController {
             if (trigger == Trigger.MANUAL) {
                 scheduler.onManualStarted();
             }
+            log.debug("Sync starting ({})", trigger);
+            current = run(playerName);
         }
-        log.debug("Sync starting ({})", trigger);
         notifyListener();
-        executor.execute(() -> run(playerName));
         return true;
     }
 
     /**
      * The client is closing: queues one last sync and returns its future, so the caller can hold
-     * the shutdown until it's sent. The executor runs tasks one at a time, so this waits behind any
-     * sync already in flight rather than racing it.
+     * the shutdown until it's sent. It's chained behind any sync already in flight rather than
+     * racing it.
      */
-    public Future<?> flushOnExit(String playerName) {
+    public Future<Void> flushOnExit(String playerName) {
         synchronized (this) {
             inFlight = true;
+            log.debug("Sync starting (EXIT)");
+            current = current.handle((ignored, error) -> null).thenCompose(ignored -> run(playerName));
+            return current;
         }
-        log.debug("Sync starting (EXIT)");
-        return executor.submit(() -> run(playerName));
     }
 
-    private void run(String playerName) {
-        SyncResult result;
+    /**
+     * Gathers the changes on the shared executor (a short task), then lets the request complete on
+     * OkHttp's dispatcher. The returned future completes once the result has been recorded.
+     */
+    private CompletableFuture<Void> run(String playerName) {
+        CompletableFuture<SyncResult> sync;
         try {
-            result = dataManager.submitToApi(playerName);
-        } catch (Exception e) {
-            log.warn("Sync failed: {}", e.toString());
-            result = SyncResult.of(SyncResult.Status.FAILED);
+            sync = CompletableFuture
+                    .supplyAsync(() -> dataManager.submitToApi(playerName), executor)
+                    .thenCompose(pending -> pending);
+        } catch (RejectedExecutionException e) {
+            // The executor is shutting down; record a failure rather than staying "in flight" forever.
+            sync = CompletableFuture.failedFuture(e);
         }
+        return sync
+                .exceptionally(e -> {
+                    log.warn("Sync failed: {}", e.toString());
+                    return SyncResult.of(SyncResult.Status.FAILED);
+                })
+                .thenAccept(this::finish);
+    }
 
+    private void finish(SyncResult result) {
         String followUp;
         synchronized (this) {
             scheduler.onResult(result);

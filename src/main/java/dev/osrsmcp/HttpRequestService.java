@@ -2,6 +2,7 @@ package dev.osrsmcp;
 
 import com.google.gson.Gson;
 import java.io.IOException;
+import java.util.concurrent.CompletableFuture;
 import javax.inject.Inject;
 import javax.inject.Singleton;
 import lombok.Getter;
@@ -28,19 +29,25 @@ public class HttpRequestService {
         this.gson = gson;
     }
 
-    public HttpResponse get(String url, String authToken) {
+    /**
+     * Non-blocking: the request runs on OkHttp's own dispatcher threads and the future completes
+     * with the response. It never completes exceptionally - a network failure is an unsuccessful
+     * response with code -1.
+     */
+    public CompletableFuture<HttpResponse> get(String url, String authToken) {
         Request request = buildRequest(url, authToken).get().build();
 
-        return executeRequest(request, "GET", url, null);
+        return enqueue(request, "GET", url, null);
     }
 
-    public HttpResponse post(String url, String authToken, Object requestBody) {
+    /** Non-blocking, like {@link #get}. The body is serialized on the calling thread. */
+    public CompletableFuture<HttpResponse> post(String url, String authToken, Object requestBody) {
         String requestJson = gson.toJson(requestBody);
         RequestBody body = RequestBody.create(JSON, requestJson);
 
         Request request = buildRequest(url, authToken).post(body).build();
 
-        return executeRequest(request, "POST", url, requestJson);
+        return enqueue(request, "POST", url, requestJson);
     }
 
     private Request.Builder buildRequest(String url, String authToken) {
@@ -60,18 +67,31 @@ public class HttpRequestService {
         return url.startsWith(getBaseUrl());
     }
 
-    private HttpResponse executeRequest(Request request, String method, String url, String requestBody) {
-        Call call = okHttpClient.newCall(request);
+    private CompletableFuture<HttpResponse> enqueue(Request request, String method, String url, String requestBody) {
+        CompletableFuture<HttpResponse> future = new CompletableFuture<>();
 
-        try (Response response = call.execute()) {
-            String responseBody = readBodySafe(response);
-            logRequest(method, url, requestBody, response, responseBody);
-            return new HttpResponse(response.isSuccessful(), response.code(), responseBody,
-                    parseRetryAfterSeconds(response.header("Retry-After")));
-        } catch (IOException ex) {
-            log.warn("{} {} failed: {}", method, url, ex.toString());
-            return new HttpResponse(false, -1, ex.getMessage(), 0);
-        }
+        okHttpClient.newCall(request).enqueue(new Callback() {
+            @Override
+            public void onFailure(Call call, IOException ex) {
+                log.warn("{} {} failed: {}", method, url, ex.toString());
+                future.complete(new HttpResponse(false, -1, ex.getMessage(), 0));
+            }
+
+            @Override
+            public void onResponse(Call call, Response response) {
+                try (Response r = response) {
+                    String responseBody = readBodySafe(r);
+                    logRequest(method, url, requestBody, r, responseBody);
+                    future.complete(new HttpResponse(r.isSuccessful(), r.code(), responseBody,
+                            parseRetryAfterSeconds(r.header("Retry-After"))));
+                } catch (RuntimeException ex) {
+                    log.warn("{} {} failed: {}", method, url, ex.toString());
+                    future.complete(new HttpResponse(false, -1, ex.getMessage(), 0));
+                }
+            }
+        });
+
+        return future;
     }
 
     private void logRequest(String method, String url, String requestBody, Response response, String responseBody) {

@@ -4,6 +4,9 @@ import com.google.gson.Gson;
 import java.io.IOException;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
@@ -53,9 +56,9 @@ public class HttpRequestServiceTest {
     }
 
     @Test
-    public void postSendsAuthAndJsonBody() {
+    public void postSendsAuthAndJsonBody() throws Exception {
         HttpRequestService.HttpResponse response = service(200, null, false)
-                .post(URL, "my-token", Collections.singletonMap("name", "Zezima"));
+                .post(URL, "my-token", Collections.singletonMap("name", "Zezima")).get(5, TimeUnit.SECONDS);
 
         assertTrue(response.isSuccessful());
         assertEquals("POST", seenRequest.get().method());
@@ -64,8 +67,8 @@ public class HttpRequestServiceTest {
     }
 
     @Test
-    public void postReportsTheServersRetryAfterOnRateLimit() {
-        HttpRequestService.HttpResponse response = service(429, "3", false).post(URL, "my-token", new HashMap<>());
+    public void postReportsTheServersRetryAfterOnRateLimit() throws Exception {
+        HttpRequestService.HttpResponse response = service(429, "3", false).post(URL, "my-token", new HashMap<>()).get(5, TimeUnit.SECONDS);
 
         assertFalse(response.isSuccessful());
         assertEquals(429, response.getCode());
@@ -73,11 +76,45 @@ public class HttpRequestServiceTest {
     }
 
     @Test
-    public void postReportsNetworkFailuresAsUnsuccessful() {
-        HttpRequestService.HttpResponse response = service(200, null, true).post(URL, "my-token", new HashMap<>());
+    public void postReportsNetworkFailuresAsUnsuccessful() throws Exception {
+        HttpRequestService.HttpResponse response = service(200, null, true).post(URL, "my-token", new HashMap<>()).get(5, TimeUnit.SECONDS);
 
         assertFalse(response.isSuccessful());
         assertEquals(-1, response.getCode());
+    }
+
+    @Test
+    public void postReturnsBeforeTheServerResponds() throws Exception {
+        CountDownLatch release = new CountDownLatch(1);
+        OkHttpClient slow = new OkHttpClient.Builder()
+                .addInterceptor(chain -> {
+                    try {
+                        release.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                    return new Response.Builder()
+                            .request(chain.request())
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(200)
+                            .message("OK")
+                            .body(ResponseBody.create(MediaType.parse("application/json"), "{}"))
+                            .build();
+                })
+                .build();
+        HttpRequestService service = new HttpRequestService(slow, new OsrsMcpConfig() {
+        }, new Gson());
+
+        long start = System.nanoTime();
+        CompletableFuture<HttpRequestService.HttpResponse> pending = service.post(URL, "my-token", new HashMap<>());
+        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+
+        assertTrue("post blocked for " + elapsedMs + "ms", elapsedMs < 1000);
+        assertFalse(pending.isDone());
+
+        release.countDown();
+        assertTrue(pending.get(5, TimeUnit.SECONDS).isSuccessful());
+        slow.dispatcher().executorService().shutdown();
     }
 
     @Test
